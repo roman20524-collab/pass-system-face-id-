@@ -11,6 +11,7 @@ from werkzeug.exceptions import HTTPException
 
 import config
 from recognition import FaceEngine
+from services import send_qr_to_telegram
 
 
 def connect():
@@ -44,6 +45,31 @@ def issue_paper_code(db, person_id):
     raise RuntimeError('Не удалось создать уникальный код. Повторите попытку.')
 
 
+def hash_qr_token(token):
+    pepper = config.CAMERA_KEY.encode('utf-8')
+    return hmac.new(pepper, ('qr-pass:' + token).encode('utf-8'), hashlib.sha256).hexdigest()
+
+
+def issue_qr_pass(person_id, name, employee_code):
+    """Выдаёт новый QR, отправляет его в Telegram и отзывает предыдущий."""
+    token = secrets.token_urlsafe(32)
+    digest = hash_qr_token(token)
+    with connect() as db:
+        db.execute('INSERT INTO qr_passes(qr_hash,person_id,active,created_at) VALUES(?,?,0,?)',
+                   (digest, person_id, now().isoformat()))
+    try:
+        send_qr_to_telegram(name, employee_code, token)
+    except Exception as error:
+        with connect() as db:
+            db.execute('DELETE FROM qr_passes WHERE qr_hash=? AND active=0', (digest,))
+        if isinstance(error, RuntimeError):
+            raise
+        raise RuntimeError('Не удалось отправить QR в Telegram. Проверьте токен, chat ID и интернет.') from None
+    with connect() as db:
+        db.execute('UPDATE qr_passes SET active=0 WHERE person_id=? AND active=1', (person_id,))
+        db.execute('UPDATE qr_passes SET active=1 WHERE qr_hash=?', (digest,))
+
+
 def create_app(engine=None):
     app = Flask(__name__)
     app.config['MAX_CONTENT_LENGTH'] = 8 * 1024 * 1024
@@ -64,6 +90,9 @@ def create_app(engine=None):
         CREATE TABLE IF NOT EXISTS paper_passes (
             code_hash TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
             active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS qr_passes (
+            qr_hash TEXT PRIMARY KEY, person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+            active INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
         ''')
         # Поддержка базы из старой версии без удаления сотрудников и журнала.
         columns = {row['name'] for row in db.execute('PRAGMA table_info(people)')}
@@ -73,12 +102,6 @@ def create_app(engine=None):
             db.execute('ALTER TABLE people ADD COLUMN feature BLOB')
         if 'access_mode' not in columns:
             db.execute("ALTER TABLE people ADD COLUMN access_mode TEXT NOT NULL DEFAULT 'face'")
-        # Старый режим QR теперь заменён бумажным пятизначным кодом.
-        db.execute("UPDATE people SET access_mode='code' WHERE access_mode='qr'")
-        # Отзываем таблицы старых электронных пропусков и SMS-проверок.
-        db.execute('DROP TABLE IF EXISTS passes')
-        db.execute('DROP TABLE IF EXISTS otp_challenges')
-
     def auth(role):
         def decorator(fn):
             @wraps(fn)
@@ -94,6 +117,10 @@ def create_app(engine=None):
     @app.errorhandler(ValueError)
     def invalid(error):
         return jsonify(error=str(error)), 400
+
+    @app.errorhandler(RuntimeError)
+    def operation_failed(error):
+        return jsonify(error=str(error)), 502
 
     @app.errorhandler(HTTPException)
     def http_error(error):
@@ -120,8 +147,8 @@ def create_app(engine=None):
             raise ValueError('Введите имя длиной до 150 символов')
         if not employee_code or len(employee_code) > 64:
             raise ValueError('Введите табельный номер длиной до 64 символов')
-        if mode not in ('face', 'code'):
-            raise ValueError('Выберите пропуск по лицу или по коду')
+        if mode not in ('face', 'code', 'qr'):
+            raise ValueError('Выберите пропуск по лицу, коду или QR')
 
         with connect() as db:
             blocked = db.execute('SELECT 1 FROM blocked_codes WHERE employee_code=?', (employee_code,)).fetchone()
@@ -167,7 +194,25 @@ def create_app(engine=None):
                 paper_code = issue_paper_code(db, person_id)
             if blocked:
                 db.execute('DELETE FROM blocked_codes WHERE employee_code=?', (employee_code,))
-        return jsonify(id=person_id, name=name, access_mode=mode, paper_code=paper_code), 201
+        qr_sent = False
+        if mode == 'qr':
+            issue_qr_pass(person_id, name, employee_code)
+            qr_sent = True
+        return jsonify(id=person_id, name=name, access_mode=mode,
+                       paper_code=paper_code, qr_sent=qr_sent), 201
+
+    @app.post('/api/people/<person_id>/qr')
+    @auth('admin')
+    def rotate_qr_pass(person_id):
+        with connect() as db:
+            person = db.execute('SELECT id,name,employee_code,access_mode FROM people WHERE id=?',
+                                (person_id,)).fetchone()
+        if not person:
+            return jsonify(error='Сотрудник не найден'), 404
+        if person['access_mode'] != 'qr':
+            raise ValueError('QR можно выдать только сотруднику с пропуском «По QR»')
+        issue_qr_pass(person['id'], person['name'], person['employee_code'])
+        return jsonify(qr_sent=True, message='Новый QR отправлен в Telegram. Старый QR отозван.')
 
     @app.post('/api/people/<person_id>/paper-code')
     @auth('admin')
@@ -253,6 +298,28 @@ def create_app(engine=None):
             allowed = row is not None
             name = row['name'] if row else 'Unknown'
             reason = 'Действующий бумажный код принят' if allowed else 'Код неверен или отозван'
+            db.execute('INSERT INTO events(person_id,name,allowed,time,reason) VALUES(?,?,?,?,?)',
+                       (row['id'] if row else None, name, int(allowed), instant, reason))
+        return jsonify(name=name, allowed=allowed,
+                       status='Вход разрешён' if allowed else 'Вход запрещён',
+                       time=instant, reason=reason)
+
+    @app.post('/api/check-qr')
+    @auth('camera')
+    def check_qr():
+        payload = request.get_json(silent=True) or {}
+        token = (payload.get('token') or '').strip()
+        if not token or len(token) > 200:
+            raise ValueError('QR-код пуст или имеет неверный формат')
+        instant = now().isoformat()
+        with connect() as db:
+            row = db.execute('''SELECT p.id,p.name FROM qr_passes q
+                                JOIN people p ON p.id=q.person_id
+                                WHERE q.qr_hash=? AND q.active=1 AND p.access_mode='qr' ''',
+                             (hash_qr_token(token),)).fetchone()
+            allowed = row is not None
+            name = row['name'] if row else 'Unknown'
+            reason = 'Действующий QR-пропуск принят' if allowed else 'QR неверен или отозван'
             db.execute('INSERT INTO events(person_id,name,allowed,time,reason) VALUES(?,?,?,?,?)',
                        (row['id'] if row else None, name, int(allowed), instant, reason))
         return jsonify(name=name, allowed=allowed,

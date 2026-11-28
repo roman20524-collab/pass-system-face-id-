@@ -4,4 +4,5 @@ opencv-python>=4.10,<5
 Pillow>=10,<13
 python-dotenv>=1,<2
 requests>=2.32,<3
+qrcode[pil]>=7.4,<9
 tzdata>=2024.1

@@ -3,6 +3,8 @@ import argparse
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import tkinter as tk
+from tkinter import simpledialog
 
 import cv2
 import numpy as np
@@ -48,6 +50,16 @@ def check_code(code):
     return response.json()
 
 
+def check_qr(token):
+    response = requests.post(
+        config.API_URL + '/api/check-qr',
+        headers={'X-API-Key': config.CAMERA_KEY},
+        json={'token': token}, timeout=10,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--input', default='0', help='Номер камеры или путь к фотографии')
@@ -69,8 +81,11 @@ def main():
 
     pool = ThreadPoolExecutor(max_workers=1)
     pending, next_check = None, 0
-    entering_code, code_buffer = False, ''
-    label, allowed = 'Лицо: автоматическая проверка | Enter — ввести код', False
+    next_qr_check = 0
+    qr_detector = cv2.QRCodeDetector()
+    label, allowed = 'Лицо: авто | QR: покажите камере | Enter: код', False
+    dialog_root = tk.Tk()
+    dialog_root.withdraw()
     try:
         while True:
             ok, frame = cap.read()
@@ -87,45 +102,59 @@ def main():
                     allowed, label = False, 'Нет ответа сервера — вход запрещён'
                 pending = None
 
-            if not entering_code and pending is None and time.monotonic() >= next_check:
+            qr_token, _, _ = qr_detector.detectAndDecode(frame)
+            current_time = time.monotonic()
+            if qr_token and pending is None and current_time >= next_qr_check:
+                next_qr_check = current_time + 5
+                try:
+                    result = check_qr(qr_token)
+                    allowed = result['allowed']
+                    label = f"{result['name']} — {result['status']}\n{result['reason']}"
+                    print(result)
+                except (requests.RequestException, ValueError, KeyError):
+                    allowed = False
+                    label = 'Ошибка сервера — QR не проверен'
+                next_check = time.monotonic() + (30 if allowed else 3)
+
+            if pending is None and time.monotonic() >= next_check:
                 pending = pool.submit(check_face, frame.copy())
                 next_check = time.monotonic() + 3
-                allowed, label = False, 'Проверка лица... | Enter — ввести код'
+                allowed, label = False, 'Проверка лица... | QR: покажите камере | Enter: код'
 
-            shown_label = label
-            if entering_code:
-                shown_label = f"Введите 5 цифр: {'*' * len(code_buffer)}\nEnter — подтвердить, Esc — отмена"
-            cv2.imshow('Access control | Q - exit', draw_label(frame, shown_label, allowed))
+            cv2.imshow('Пропуск | Enter — код, Q — выход', draw_label(frame, label, allowed))
             key = cv2.waitKey(1) & 0xFF
 
             if key in (ord('q'), ord('Q')):
                 break
-            if key in (10, 13) and not entering_code:
-                entering_code, code_buffer = True, ''
+            if key in (10, 13):
                 allowed = False
-            elif entering_code:
-                if key == 27:
-                    entering_code, code_buffer = False, ''
-                    label = 'Ввод кода отменён | Enter — ввести код'
+                code = simpledialog.askstring(
+                    'Бумажный пропуск',
+                    'Введите пятизначный код пропуска:',
+                    parent=dialog_root,
+                )
+                if code is None:
+                    label = 'Ввод кода отменён | Enter — поле кода'
                     next_check = time.monotonic() + 1
-                elif key in (8, 127):
-                    code_buffer = code_buffer[:-1]
-                elif key in (10, 13) and len(code_buffer) == 5:
-                    try:
-                        result = check_code(code_buffer)
-                        allowed = result['allowed']
-                        label = f"{result['name']} — {result['status']}\n{result['reason']}"
-                        print(result)
-                    except (requests.RequestException, ValueError):
-                        allowed = False
-                        label = 'Ошибка сервера — доступ запрещён'
-                    entering_code, code_buffer = False, ''
-                    next_check = time.monotonic() + (30 if allowed else 3)
-                elif ord('0') <= key <= ord('9') and len(code_buffer) < 5:
-                    code_buffer += chr(key)
+                    continue
+                code = code.strip()
+                if len(code) != 5 or not code.isascii() or not code.isdigit():
+                    label = 'Нужно ввести ровно 5 цифр | Enter — поле кода'
+                    next_check = time.monotonic() + 1
+                    continue
+                try:
+                    result = check_code(code)
+                    allowed = result['allowed']
+                    label = f"{result['name']} — {result['status']}\n{result['reason']}"
+                    print(result)
+                except (requests.RequestException, ValueError, KeyError):
+                    allowed = False
+                    label = 'Ошибка сервера — доступ запрещён'
+                next_check = time.monotonic() + (30 if allowed else 3)
     finally:
         cap.release()
         cv2.destroyAllWindows()
+        dialog_root.destroy()
         pool.shutdown(wait=False, cancel_futures=True)
 
 

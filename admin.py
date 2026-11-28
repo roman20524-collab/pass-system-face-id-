@@ -34,6 +34,8 @@ class Admin(tk.Tk):
         ttk.Radiobutton(methods, text='По лицу', variable=self.access_mode, value='face').pack(side='left', padx=(0, 12))
         ttk.Radiobutton(methods, text='По пятизначному бумажному коду',
                         variable=self.access_mode, value='code').pack(side='left')
+        ttk.Radiobutton(methods, text='По QR-коду (Telegram)',
+                        variable=self.access_mode, value='qr').pack(side='left', padx=(12, 0))
         self.photo_label = ttk.Label(form, text='Фото не выбрано (требуется для пропуска по лицу)')
         self.photo_label.pack(anchor='w')
         self.key_label = ttk.Label(form, text='Ключ начальства не выбран')
@@ -54,6 +56,7 @@ class Admin(tk.Tk):
         toolbar.pack(fill='x', padx=12)
         ttk.Button(toolbar, text='Обновить', command=self.refresh).pack(side='left', padx=(0, 5))
         ttk.Button(toolbar, text='Перевыпустить код', command=self.rotate_pass_code).pack(side='left', padx=5)
+        ttk.Button(toolbar, text='Перевыпустить QR', command=self.rotate_qr).pack(side='left', padx=5)
         ttk.Button(toolbar, text='Удалить сотрудника', command=self.delete).pack(side='left', padx=5)
 
         tabs = ttk.Notebook(self)
@@ -141,6 +144,8 @@ class Admin(tk.Tk):
             code = result.get('paper_code')
             if code:
                 self.save_paper_slip(result['name'], employee_code, code)
+            elif result.get('qr_sent'):
+                messagebox.showinfo('QR-пропуск', 'QR-код отправлен в настроенный Telegram-чат.')
             self.name.set('')
             self.employee_code.set('')
             self.photo = ''
@@ -189,6 +194,21 @@ class Admin(tk.Tk):
             self.save_paper_slip(name, employee_code, result['paper_code'])
         self.run(lambda: self.request('POST', '/api/people/' + person_id + '/paper-code'), done)
 
+    def rotate_qr(self):
+        person_id = self.selected()
+        if not person_id:
+            return
+        name, employee_code, mode = self.people.item(person_id, 'values')
+        if mode != 'По QR':
+            messagebox.showerror('Нельзя перевыпустить', 'У выбранного сотрудника пропуск не по QR')
+            return
+        if not messagebox.askyesno('Перевыпуск QR', 'После отправки новый QR старый перестанет работать. Продолжить?'):
+            return
+
+        def done(_result):
+            messagebox.showinfo('QR-пропуск', f'Новый QR сотрудника {name} отправлен в Telegram.')
+        self.run(lambda: self.request('POST', '/api/people/' + person_id + '/qr'), done)
+
     def delete(self):
         person_id = self.selected()
         if person_id and messagebox.askyesno('Удаление', 'Удалить сотрудника и отозвать его пропуск?'):
@@ -218,7 +238,8 @@ class Admin(tk.Tk):
                 for item in tree.get_children():
                     tree.delete(item)
             for person in data[0]:
-                mode = 'По лицу' if person['access_mode'] == 'face' else 'Только код'
+                mode = {'face': 'По лицу', 'code': 'Только код', 'qr': 'По QR'}.get(
+                    person['access_mode'], person['access_mode'])
                 self.people.insert('', 'end', iid=person['id'],
                                    values=(person['name'], person.get('employee_code', ''), mode))
             for event in data[1]:
